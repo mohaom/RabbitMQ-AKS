@@ -1,0 +1,143 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rabbitmq-prod
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: rabbitmq-prod-default-user
+  namespace: rabbitmq-prod
+type: Opaque
+stringData:
+  username: admin
+  password: "ChangeThisToAStrongPassword123!"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: rabbitmq-load-definitions
+  namespace: rabbitmq-prod
+type: Opaque
+stringData:
+  definitions.json: |
+    {
+      "vhosts": [
+        { "name": "/" }
+      ],
+      "users": [
+        {
+          "name": "admin",
+          "password": "ChangeThisToAStrongPassword123!",
+          "tags": "administrator"
+        }
+      ],
+      "permissions": [
+        {
+          "user": "admin",
+          "vhost": "/",
+          "configure": ".*",
+          "write": ".*",
+          "read": ".*"
+        }
+      ],
+      "policies": [
+        {
+          "vhost": "/",
+          "name": "ha-all",
+          "pattern": "^",
+          "apply-to": "classic_queues",
+          "definition": {
+            "ha-mode": "all",
+            "ha-sync-mode": "automatic"
+          },
+          "priority": 1
+        }
+      ]
+    }
+---
+apiVersion: rabbitmq.com/v1beta1
+kind: RabbitmqCluster
+metadata:
+  name: rabbitmq-prod
+  namespace: rabbitmq-prod
+spec:
+  replicas: 3
+  image: rabbitmq:3.13.7-management
+
+  service:
+    type: LoadBalancer
+    annotations:
+      service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+
+  persistence:
+    storageClassName: managed-csi-premium
+    storage: 256Gi
+
+  resources:
+    requests:
+      cpu: "2"
+      memory: 8Gi
+    limits:
+      cpu: "2"
+      memory: 8Gi
+
+  affinity:
+    podAntiAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        - labelSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values:
+                  - rabbitmq-prod
+          topologyKey: kubernetes.io/hostname
+
+  rabbitmq:
+    additionalConfig: |
+      load_definitions = /etc/rabbitmq/definitions.json
+      cluster_partition_handling = pause_minority
+      disk_free_limit.relative = 1.0
+      collect_statistics_interval = 10000
+      queue_master_locator = min-masters
+
+  override:
+    statefulSet:
+      spec:
+        template:
+          spec:
+            nodeSelector:
+              workload: rabbitmq
+            tolerations:
+              - key: "workload"
+                operator: "Equal"
+                value: "rabbitmq"
+                effect: "NoSchedule"
+            volumes:
+              - name: rabbitmq-definitions
+                secret:
+                  secretName: rabbitmq-load-definitions
+            containers:
+              - name: rabbitmq
+                volumeMounts:
+                  - name: rabbitmq-definitions
+                    mountPath: /etc/rabbitmq/definitions.json
+                    subPath: definitions.json
+            topologySpreadConstraints:
+              - maxSkew: 1
+                topologyKey: topology.kubernetes.io/zone
+                whenUnsatisfiable: DoNotSchedule
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: rabbitmq-prod
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rabbitmq-prod-pdb
+  namespace: rabbitmq-prod
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rabbitmq-prod
